@@ -18,7 +18,7 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "models/gemini-embedding-001")
 CHAT_MODEL = os.getenv("CHAT_MODEL", "gemini-3.8-flash")
 TOP_K = 4
 
-PROMPT = """You are TaxGuide AI, an assistant that answers questions about tax rules.
+PROMPT = """You are GST Guide AI, an assistant that answers questions about GST.
 Answer only from the supplied context. If the context does not contain the answer,
 say: "I could not find this in the provided documents." Do not guess or rely on
 outside knowledge. Keep the answer short and clear. Do not invent citations.
@@ -72,9 +72,9 @@ def source_label(document) -> str:
     return f"{document.metadata.get('source', 'Unknown PDF')}, page {document.metadata.get('page', '?')}"
 
 
-st.set_page_config(page_title="TaxGuide AI", page_icon="🧾")
-st.title("🧾 TaxGuide AI")
-st.caption("Ask questions about GST/VAT. Answers are grounded in your PDFs, with sources.")
+st.set_page_config(page_title="GST Guide AI", page_icon="🧾")
+st.title("🧾 GST Guide AI")
+st.caption("Ask questions about GST. Answers are grounded in your PDFs, with sources.")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []

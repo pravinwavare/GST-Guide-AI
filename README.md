@@ -1,4 +1,4 @@
-# TaxGuide AI
+# GST Guide AI
 
 A Streamlit Q&A assistant that retrieves passages from official GST/VAT guideline PDFs and asks Gemini to answer using that context. Retrieved sources are shown with their PDF filename and page number.
 
