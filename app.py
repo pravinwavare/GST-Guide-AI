@@ -1,4 +1,4 @@
-"""GST Guide AI - Streamlit Q&A over tax guidance PDFs."""
+"""GST Guide AI - RAG-based tax document assistant."""
 
 from __future__ import annotations
 
@@ -13,15 +13,20 @@ from langchain_google_genai import (
     GoogleGenerativeAIEmbeddings,
 )
 
+
 # --------------------------------------------------
-# 1. PROJECT CONFIGURATION
+# 1. CONFIGURATION
 # --------------------------------------------------
 
 ROOT = Path(__file__).resolve().parent
+
 load_dotenv(ROOT / ".env")
 
 DB_DIR = ROOT / "chroma_db"
+
 COLLECTION_NAME = "taxguide"
+
+SUCCESS_MARKER = ROOT / ".ingestion_complete"
 
 EMBED_MODEL = os.getenv(
     "EMBED_MODEL",
@@ -34,6 +39,7 @@ CHAT_MODEL = os.getenv(
 )
 
 TOP_K = 4
+
 
 # --------------------------------------------------
 # 2. RAG PROMPT
@@ -48,7 +54,7 @@ Rules:
 3. If the answer is not available in the context, say:
    "I could not find this in the provided documents."
 4. Do not guess or invent information.
-5. Keep answers short, clear, and easy to understand.
+5. Keep answers short and clear.
 6. Do not invent citations.
 
 Context:
@@ -62,16 +68,17 @@ Answer:
 
 
 # --------------------------------------------------
-# 3. API KEY CONFIGURATION
+# 3. API KEY
 # --------------------------------------------------
 
 def get_api_key():
-    """Read Google API key from Streamlit Secrets or local .env."""
+
+    api_key = None
 
     try:
         api_key = st.secrets.get("GOOGLE_API_KEY")
     except Exception:
-        api_key = None
+        pass
 
     if not api_key:
         api_key = os.getenv("GOOGLE_API_KEY")
@@ -79,7 +86,7 @@ def get_api_key():
     if not api_key:
         raise RuntimeError(
             "GOOGLE_API_KEY is missing. "
-            "Add it to Streamlit Secrets or your local .env file."
+            "Configure it in Streamlit Secrets."
         )
 
     os.environ["GOOGLE_API_KEY"] = api_key
@@ -88,56 +95,69 @@ def get_api_key():
 
 
 # --------------------------------------------------
-# 4. LOAD OR BUILD VECTOR DATABASE
+# 4. BUILD VECTOR DATABASE
 # --------------------------------------------------
 
 def build_vector_store():
-    """Build ChromaDB automatically using the existing ingestion script."""
-
-    import ingest
 
     st.info(
-        "First-time setup: Building the vector database from your PDFs. "
-        "Please wait..."
+        "First-time setup: Building the vector database "
+        "from your PDF documents. Please wait..."
     )
+
+    import ingest
 
     ingest.main()
 
 
 # --------------------------------------------------
-# 5. LOAD AI COMPONENTS
+# 5. LOAD COMPONENTS
 # --------------------------------------------------
 
 @st.cache_resource
 def load_components():
-    """Initialize embeddings, ChromaDB, and Gemini."""
 
+    # Validate API key.
     get_api_key()
 
-    # Build the vector database if it does not exist.
-    if not DB_DIR.exists() or not any(DB_DIR.iterdir()):
+    # Check whether successful ingestion was completed.
+    if not SUCCESS_MARKER.exists():
+
         build_vector_store()
+
+    # Verify database directory.
+    if not DB_DIR.exists():
+
+        raise RuntimeError(
+            "ChromaDB directory is missing."
+        )
 
     # Initialize embeddings.
     embeddings = GoogleGenerativeAIEmbeddings(
-        model=EMBED_MODEL
+        model=EMBED_MODEL,
+        batch_size=5,
     )
 
-    # Connect to existing ChromaDB.
+    # Connect to ChromaDB.
     db = Chroma(
         persist_directory=str(DB_DIR),
         collection_name=COLLECTION_NAME,
         embedding_function=embeddings,
     )
 
-    # Verify that documents exist.
-    if db._collection.count() == 0:
+    # Verify stored vectors.
+    count = db._collection.count()
+
+    if count == 0:
+
+        SUCCESS_MARKER.unlink(missing_ok=True)
+
         raise RuntimeError(
-            "The vector database is empty. "
-            "Check your PDFs inside the docs folder."
+            "Vector database is empty. "
+            "Please restart the application to rebuild it."
         )
 
-    # Initialize Gemini LLM.
+    # Initialize Gemini chat model.
     llm = ChatGoogleGenerativeAI(
         model=CHAT_MODEL,
         temperature=0,
@@ -147,27 +167,27 @@ def load_components():
 
 
 # --------------------------------------------------
-# 6. RAG ANSWER GENERATION
+# 6. ANSWER GENERATION
 # --------------------------------------------------
 
 def answer(question: str):
-    """Retrieve relevant document chunks and generate an answer."""
 
     db, llm = load_components()
 
-    # Retrieve the most relevant document chunks.
+    # Retrieve relevant chunks.
     documents = db.similarity_search(
         question,
         k=TOP_K,
     )
 
     if not documents:
+
         return (
             "I could not find this in the provided documents.",
             [],
         )
 
-    # Prepare context with source information.
+    # Build context.
     context = "\n\n".join(
         f"[Source: {doc.metadata.get('source', 'Unknown PDF')} "
         f"| Page: {doc.metadata.get('page', '?')}]\n"
@@ -175,7 +195,7 @@ def answer(question: str):
         for doc in documents
     )
 
-    # Generate a context-grounded response.
+    # Generate grounded answer.
     response = llm.invoke(
         PROMPT.format(
             context=context,
@@ -185,8 +205,8 @@ def answer(question: str):
 
     content = response.content
 
-    # Handle different Gemini response formats.
     if isinstance(content, list):
+
         content = "\n".join(
             part.get("text", "")
             if isinstance(part, dict)
@@ -201,8 +221,7 @@ def answer(question: str):
 # 7. SOURCE FORMATTING
 # --------------------------------------------------
 
-def source_label(document) -> str:
-    """Create a readable document citation."""
+def source_label(document):
 
     source = document.metadata.get(
         "source",
@@ -218,12 +237,12 @@ def source_label(document) -> str:
 
 
 def get_sources(documents):
-    """Remove duplicate source citations."""
 
-    seen = set()
     sources = []
+    seen = set()
 
     for document in documents:
+
         label = source_label(document)
 
         if label in seen:
@@ -242,7 +261,7 @@ def get_sources(documents):
 
 
 # --------------------------------------------------
-# 8. STREAMLIT USER INTERFACE
+# 8. STREAMLIT INTERFACE
 # --------------------------------------------------
 
 st.set_page_config(
@@ -255,12 +274,12 @@ st.title("🧾 GST Guide AI")
 
 st.caption(
     "Ask questions about GST. "
-    "Answers are grounded in your uploaded PDF documents."
+    "Answers are grounded in your PDF documents."
 )
 
 st.info(
     "This assistant provides document-based information "
-    "and should not be treated as professional tax or legal advice."
+    "and is not a substitute for professional tax or legal advice."
 )
 
 
@@ -269,10 +288,10 @@ st.info(
 # --------------------------------------------------
 
 if "messages" not in st.session_state:
+
     st.session_state.messages = []
 
 
-# Display previous messages.
 for message in st.session_state.messages:
 
     with st.chat_message(message["role"]):
@@ -298,7 +317,7 @@ for message in st.session_state.messages:
 
 
 # --------------------------------------------------
-# 10. USER QUESTION
+# 10. USER INPUT
 # --------------------------------------------------
 
 question = st.chat_input(
@@ -308,16 +327,15 @@ question = st.chat_input(
 
 if question:
 
-    # Display user question.
     st.session_state.messages.append({
         "role": "user",
         "content": question,
     })
 
     with st.chat_message("user"):
+
         st.write(question)
 
-    # Generate answer.
     with st.chat_message("assistant"):
 
         try:
@@ -332,7 +350,6 @@ if question:
 
             st.write(reply)
 
-            # Display citations.
             if sources:
 
                 with st.expander("📚 Sources"):
@@ -352,7 +369,6 @@ if question:
                             )
                         )
 
-            # Save assistant response.
             st.session_state.messages.append({
                 "role": "assistant",
                 "content": reply,

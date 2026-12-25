@@ -16,7 +16,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
 # --------------------------------------------------
-# 1. PROJECT CONFIGURATION
+# 1. CONFIGURATION
 # --------------------------------------------------
 
 ROOT = Path(__file__).resolve().parent
@@ -28,6 +28,9 @@ DB_DIR = ROOT / "chroma_db"
 
 COLLECTION_NAME = "taxguide"
 
+# Marker is created only after successful ingestion.
+SUCCESS_MARKER = ROOT / ".ingestion_complete"
+
 EMBED_MODEL = os.getenv(
     "EMBED_MODEL",
     "models/gemini-embedding-001"
@@ -35,30 +38,28 @@ EMBED_MODEL = os.getenv(
 
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 150
-BATCH_SIZE = 50
+
+# Small batches help control Gemini API request rates.
+BATCH_SIZE = 5
+
+# Delay between batches.
+BATCH_DELAY = 2
+
+MAX_RETRIES = 6
 
 
 # --------------------------------------------------
-# 2. API KEY CONFIGURATION
+# 2. API KEY
 # --------------------------------------------------
 
-def get_api_key() -> str:
-    """Get Google API key from environment or Streamlit Secrets."""
+def get_api_key():
 
     api_key = os.getenv("GOOGLE_API_KEY")
-
-    # Streamlit Secrets fallback when running on Streamlit Cloud.
-    if not api_key:
-        try:
-            import streamlit as st
-            api_key = st.secrets.get("GOOGLE_API_KEY")
-        except Exception:
-            api_key = None
 
     if not api_key:
         raise RuntimeError(
             "GOOGLE_API_KEY is missing. "
-            "Configure it in Streamlit Secrets or your local .env file."
+            "Configure it in Streamlit Secrets or .env."
         )
 
     os.environ["GOOGLE_API_KEY"] = api_key
@@ -71,7 +72,6 @@ def get_api_key() -> str:
 # --------------------------------------------------
 
 def load_documents():
-    """Extract PDF pages and preserve source filenames and page numbers."""
 
     if not DOCS_DIR.exists():
         raise FileNotFoundError(
@@ -82,8 +82,7 @@ def load_documents():
 
     if not pdf_files:
         raise FileNotFoundError(
-            f"No PDF files found in {DOCS_DIR}. "
-            "Upload your tax guideline PDFs."
+            "No PDF files found inside docs/."
         )
 
     documents = []
@@ -91,15 +90,16 @@ def load_documents():
     for pdf_path in pdf_files:
 
         try:
+
             loader = PyPDFLoader(str(pdf_path))
+
             pages = loader.load()
 
             for page in pages:
 
-                # Preserve PDF filename.
                 page.metadata["source"] = pdf_path.name
 
-                # Convert zero-based page numbering to one-based.
+                # Convert zero-based to one-based page numbers.
                 page.metadata["page"] = (
                     int(page.metadata.get("page", 0)) + 1
                 )
@@ -113,13 +113,11 @@ def load_documents():
         except Exception as exc:
 
             raise RuntimeError(
-                f"Failed to read PDF {pdf_path.name}: {exc}"
+                f"Failed to read {pdf_path.name}: {exc}"
             ) from exc
 
     if not documents:
-        raise RuntimeError(
-            "No PDF pages could be extracted."
-        )
+        raise RuntimeError("No PDF pages were extracted.")
 
     return documents
 
@@ -129,7 +127,6 @@ def load_documents():
 # --------------------------------------------------
 
 def split_documents(documents):
-    """Split PDF pages into smaller overlapping text chunks."""
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,
@@ -139,7 +136,6 @@ def split_documents(documents):
 
     chunks = splitter.split_documents(documents)
 
-    # Remove empty chunks.
     chunks = [
         chunk for chunk in chunks
         if chunk.page_content.strip()
@@ -147,8 +143,7 @@ def split_documents(documents):
 
     if not chunks:
         raise RuntimeError(
-            "No text chunks were generated. "
-            "Your PDFs may be scanned and require OCR."
+            "No text extracted. Scanned PDFs may require OCR."
         )
 
     print(f"Created {len(chunks)} chunks.")
@@ -157,11 +152,10 @@ def split_documents(documents):
 
 
 # --------------------------------------------------
-# 5. GENERATE STABLE CHUNK IDS
+# 5. STABLE CHUNK IDS
 # --------------------------------------------------
 
-def chunk_id(document, chunk_index: int) -> str:
-    """Generate a unique and reproducible ID for each chunk."""
+def chunk_id(document, chunk_index):
 
     identity = "|".join([
         str(document.metadata.get("source", "")),
@@ -176,23 +170,85 @@ def chunk_id(document, chunk_index: int) -> str:
 
 
 # --------------------------------------------------
-# 6. INITIALIZE GEMINI EMBEDDINGS
+# 6. GEMINI EMBEDDINGS
 # --------------------------------------------------
 
 def create_embeddings():
-    """Initialize Google's embedding model."""
 
     return GoogleGenerativeAIEmbeddings(
-        model=EMBED_MODEL
+        model=EMBED_MODEL,
+
+        # Limit the number of texts sent per embedding request.
+        batch_size=BATCH_SIZE,
     )
 
 
 # --------------------------------------------------
-# 7. CREATE CHROMADB VECTOR STORE
+# 7. RATE LIMIT DETECTION
+# --------------------------------------------------
+
+def is_rate_limit_error(exc):
+
+    error_message = str(exc).upper()
+
+    return any(
+        keyword in error_message
+        for keyword in [
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "RATE LIMIT",
+            "QUOTA EXCEEDED",
+        ]
+    )
+
+
+# --------------------------------------------------
+# 8. ADD DOCUMENTS WITH RETRY
+# --------------------------------------------------
+
+def add_batch_with_retry(db, batch, batch_ids):
+
+    for attempt in range(MAX_RETRIES):
+
+        try:
+
+            db.add_documents(
+                documents=batch,
+                ids=batch_ids,
+            )
+
+            return
+
+        except Exception as exc:
+
+            if not is_rate_limit_error(exc):
+                raise
+
+            if attempt == MAX_RETRIES - 1:
+                raise RuntimeError(
+                    "Gemini embedding quota remained exhausted "
+                    "after multiple retries. Please try again later."
+                ) from exc
+
+            wait_time = min(
+                20 * (2 ** attempt),
+                120
+            )
+
+            print(
+                f"Gemini rate limit reached. "
+                f"Retrying in {wait_time} seconds. "
+                f"Attempt {attempt + 1}/{MAX_RETRIES}"
+            )
+
+            time.sleep(wait_time)
+
+
+# --------------------------------------------------
+# 9. CREATE VECTOR DATABASE
 # --------------------------------------------------
 
 def create_vector_store(chunks, embeddings):
-    """Store document embeddings in a persistent ChromaDB collection."""
 
     DB_DIR.mkdir(
         parents=True,
@@ -203,15 +259,18 @@ def create_vector_store(chunks, embeddings):
         path=str(DB_DIR)
     )
 
-    # Delete the old collection before rebuilding.
+    # Remove the previous collection before rebuilding.
     try:
+
         client.delete_collection(
             COLLECTION_NAME
         )
-        print("Deleted existing vector collection.")
+
+        print("Previous collection deleted.")
 
     except Exception:
-        print("No previous collection found. Creating a new one.")
+
+        print("Creating a new collection.")
 
     db = Chroma(
         client=client,
@@ -219,9 +278,9 @@ def create_vector_store(chunks, embeddings):
         embedding_function=embeddings,
     )
 
-    # Add document chunks in batches.
     total_chunks = len(chunks)
 
+    # Process small batches.
     for start in range(0, total_chunks, BATCH_SIZE):
 
         batch = chunks[
@@ -233,9 +292,16 @@ def create_vector_store(chunks, embeddings):
             for offset, chunk in enumerate(batch)
         ]
 
-        db.add_documents(
-            documents=batch,
-            ids=batch_ids,
+        print(
+            f"Processing chunks "
+            f"{start + 1} to {start + len(batch)} "
+            f"of {total_chunks}"
+        )
+
+        add_batch_with_retry(
+            db,
+            batch,
+            batch_ids,
         )
 
         processed = min(
@@ -244,88 +310,80 @@ def create_vector_store(chunks, embeddings):
         )
 
         print(
-            f"Stored {processed}/{total_chunks} chunks."
+            f"Successfully stored {processed}/{total_chunks} chunks."
         )
 
-        if start + BATCH_SIZE < total_chunks:
-            time.sleep(1)
-
-    print("\nVector database created successfully!")
-
-    print(f"Database location: {DB_DIR}")
-
-    print(
-        f"Total indexed chunks: {total_chunks}"
-    )
+        if processed < total_chunks:
+            time.sleep(BATCH_DELAY)
 
     return db
 
 
 # --------------------------------------------------
-# 8. MAIN INGESTION PIPELINE
+# 10. MAIN INGESTION PIPELINE
 # --------------------------------------------------
 
 def main():
-    """Execute the complete PDF-to-vector database pipeline."""
 
     print("\nStarting TaxGuide AI ingestion...\n")
+
+    # Remove the old success marker first.
+    SUCCESS_MARKER.unlink(missing_ok=True)
 
     # Step 1: Validate API key.
     get_api_key()
 
-    print("Google API key verified.")
-
-    # Step 2: Load PDF documents.
-    print("\nLoading PDF documents...")
+    # Step 2: Load PDFs.
+    print("Loading PDF documents...")
 
     pages = load_documents()
 
-    print(
-        f"Total PDF pages loaded: {len(pages)}"
-    )
+    print(f"Total pages: {len(pages)}")
 
-    # Step 3: Split documents.
-    print("\nSplitting documents into chunks...")
+    # Step 3: Chunk documents.
+    print("\nSplitting documents...")
 
     chunks = split_documents(pages)
 
-    # Step 4: Initialize embeddings.
+    # Step 4: Initialize Gemini.
     print("\nInitializing Gemini embeddings...")
 
     embeddings = create_embeddings()
 
-    # Step 5: Store embeddings in ChromaDB.
-    print("\nCreating ChromaDB vector store...")
+    # Step 5: Create ChromaDB.
+    print("\nCreating vector database...")
 
     db = create_vector_store(
         chunks,
         embeddings
     )
 
-    # Step 6: Verify database.
+    # Step 6: Verify stored vectors.
     count = db._collection.count()
 
-    if count == 0:
+    if count != len(chunks):
         raise RuntimeError(
-            "Vector database creation failed. "
-            "No chunks were stored."
+            f"Vector verification failed. "
+            f"Expected {len(chunks)}, found {count}."
         )
 
-    print("\n--------------------------------")
-    print("TAXGUIDE AI INGESTION COMPLETED")
-    print("--------------------------------")
+    # Step 7: Mark ingestion successful.
+    SUCCESS_MARKER.write_text(
+        f"Indexed {count} chunks successfully.",
+        encoding="utf-8"
+    )
+
+    print("\n================================")
+    print("INGESTION COMPLETED SUCCESSFULLY")
+    print("================================")
     print(f"PDF pages: {len(pages)}")
-    print(f"Text chunks: {len(chunks)}")
+    print(f"Chunks: {len(chunks)}")
     print(f"Stored vectors: {count}")
     print(f"Database: {DB_DIR}")
-    print("--------------------------------\n")
+    print("================================\n")
 
     return db
 
-
-# --------------------------------------------------
-# 9. SCRIPT ENTRY POINT
-# --------------------------------------------------
 
 if __name__ == "__main__":
     main()
